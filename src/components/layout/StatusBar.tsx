@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useStudioStore } from '@/src/store/useStudioStore';
+import { getResolvedPageDimensions } from '@/src/core/pdf-parser/metadataParser';
 import { formatFileSize } from '@/src/utils/format';
 
 export function StatusBar() {
@@ -7,7 +8,7 @@ export function StatusBar() {
   const currentPage = useStudioStore((s) => s.currentPage);
   const zoom = useStudioStore((s) => s.zoom);
   const runtimeMode = useStudioStore((s) => s.runtimeMode);
-  const setCurrentPage = useStudioStore((s) => s.setCurrentPage);
+  const requestScrollToPage = useStudioStore((s) => s.requestScrollToPage);
 
   const [pageInput, setPageInput] = useState(String(currentPage));
 
@@ -15,16 +16,12 @@ export function StatusBar() {
     setPageInput(String(currentPage));
   }, [currentPage]);
 
-  const pageDims = documentInfo?.pageDimensions[currentPage - 1];
+  const pageDims = getResolvedPageDimensions(documentInfo, currentPage);
 
   const commitPageInput = () => {
     const parsed = Number.parseInt(pageInput, 10);
     if (!Number.isNaN(parsed) && documentInfo) {
-      setCurrentPage(parsed);
-      const target = document.getElementById(
-        `pdf-page-${Math.max(1, Math.min(documentInfo.pageCount, parsed))}`
-      );
-      target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      requestScrollToPage(parsed);
     } else {
       setPageInput(String(currentPage));
     }

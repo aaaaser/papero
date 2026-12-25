@@ -2,17 +2,24 @@ import { create } from 'zustand';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import type {
   OpenDocumentInfo,
+  PasswordRequestState,
+  PdfPageDimensions,
   RuntimeMode,
+  ScrollRequest,
   SidebarTab,
   StudioNotice,
   ToolId,
   ZoomMode,
 } from '@/src/types/pdf';
-import { loadLocalPdfFile } from '@/src/core/pdf-renderer/pdfjsClient';
 import {
-  parsePageDimensions,
+  loadLocalPdfFile,
+  PdfLoadError,
+  type PasswordPromptReason,
+} from '@/src/core/pdf-renderer/pdfjsClient';
+import {
   parsePdfMetadata,
   parsePdfOutline,
+  parseSinglePageDimensions,
 } from '@/src/core/pdf-parser/metadataParser';
 import { clampPageNumber, normalizeRotation } from '@/src/core/page-manager';
 import { detectRuntimeMode } from '@/src/native/tauriBridge';
@@ -22,6 +29,23 @@ const MAX_ZOOM = 4.0;
 const ZOOM_STEP = 0.25;
 
 let noticeCounter = 1;
+let scrollNonce = 1;
+let openRequestCounter = 1;
+let pendingPasswordResolver: ((password: string | null) => void) | null = null;
+
+function resolvePendingPassword(value: string | null): void {
+  const resolver = pendingPasswordResolver;
+  pendingPasswordResolver = null;
+  resolver?.(value);
+}
+
+function areDimensionsEqual(a: PdfPageDimensions, b: PdfPageDimensions): boolean {
+  return (
+    a.widthPt === b.widthPt &&
+    a.heightPt === b.heightPt &&
+    a.nativeRotation === b.nativeRotation
+  );
+}
 
 interface StudioState {
   runtimeMode: RuntimeMode;
@@ -30,8 +54,10 @@ interface StudioState {
   documentInfo: OpenDocumentInfo | null;
   isLoadingDocument: boolean;
   loadError: string | null;
+  passwordRequest: PasswordRequestState | null;
 
   currentPage: number;
+  scrollRequest: ScrollRequest | null;
   zoom: number;
   zoomMode: ZoomMode;
   viewRotation: number;
@@ -44,12 +70,19 @@ interface StudioState {
   notice: StudioNotice | null;
 
   openFile: (file: File) => Promise<void>;
+  submitPassword: (password: string) => void;
+  cancelPassword: () => void;
   closeDocument: () => void;
+
   setCurrentPage: (page: number) => void;
+  requestScrollToPage: (page: number) => void;
+  clearScrollRequest: () => void;
   nextPage: () => void;
   previousPage: () => void;
+  cachePageDimensions: (pageNumber: number, dimensions: PdfPageDimensions) => void;
 
   setZoom: (scale: number) => void;
+  syncFitZoomDisplay: (scale: number) => void;
   zoomIn: () => void;
   zoomOut: () => void;
   setZoomMode: (mode: ZoomMode) => void;
@@ -74,8 +107,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   documentInfo: null,
   isLoadingDocument: false,
   loadError: null,
+  passwordRequest: null,
 
   currentPage: 1,
+  scrollRequest: null,
   zoom: 1,
   zoomMode: 'fit-width',
   viewRotation: 0,
@@ -102,16 +137,52 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       return;
     }
 
+    // Batalkan permintaan password lama jika pengguna membuka file baru.
+    resolvePendingPassword(null);
+    const requestId = ++openRequestCounter;
     const previousDispose = get().disposeDocument;
-    set({ isLoadingDocument: true, loadError: null });
+
+    set({
+      isLoadingDocument: true,
+      loadError: null,
+      passwordRequest: null,
+    });
+
+    const requestPassword = (reason: PasswordPromptReason): Promise<string | null> => {
+      if (requestId !== openRequestCounter) {
+        return Promise.resolve(null);
+      }
+      return new Promise<string | null>((resolve) => {
+        pendingPasswordResolver = resolve;
+        set({
+          passwordRequest: {
+            fileName: file.name,
+            isIncorrectAttempt: reason === 'incorrect-password',
+          },
+        });
+      });
+    };
 
     try {
-      const { proxy, rawBytes, dispose } = await loadLocalPdfFile(file);
-      const [metadata, pageDimensions, outline] = await Promise.all([
-        parsePdfMetadata(proxy, rawBytes),
-        parsePageDimensions(proxy),
+      const { proxy, pdfVersionFromHeader, wasPasswordProtected, dispose } =
+        await loadLocalPdfFile(file, { onPassword: requestPassword });
+
+      if (requestId !== openRequestCounter) {
+        await dispose().catch(() => {});
+        return;
+      }
+
+      // Ambil metadata, outline, dan dimensi halaman 1 saja agar pembukaan dokumen besar cepat.
+      const [metadata, firstPageDimensions, outline] = await Promise.all([
+        parsePdfMetadata(proxy, { pdfVersionFromHeader, wasPasswordProtected }),
+        parseSinglePageDimensions(proxy, 1),
         parsePdfOutline(proxy),
       ]);
+
+      if (requestId !== openRequestCounter) {
+        await dispose().catch(() => {});
+        return;
+      }
 
       if (previousDispose) {
         await previousDispose().catch(() => {});
@@ -125,7 +196,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         loadedAt: new Date().toISOString(),
         sourcePath: null,
         metadata,
-        pageDimensions,
+        defaultPageDimensions: firstPageDimensions,
+        pageDimensions: { 1: firstPageDimensions },
         outline,
       };
 
@@ -135,7 +207,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         documentInfo: info,
         isLoadingDocument: false,
         loadError: null,
+        passwordRequest: null,
         currentPage: 1,
+        scrollRequest: null,
         viewRotation: 0,
         zoomMode: 'fit-width',
         zoom: 1,
@@ -146,22 +220,44 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         },
       });
     } catch (error) {
+      if (requestId !== openRequestCounter) {
+        return;
+      }
+
+      const isPasswordCancelled =
+        error instanceof PdfLoadError && error.code === 'password-cancelled';
       const message =
         error instanceof Error ? error.message : 'Gagal membaca dokumen PDF lokal.';
+
       set({
         isLoadingDocument: false,
+        passwordRequest: null,
         loadError: message,
         notice: {
           id: noticeCounter++,
-          tone: 'error',
-          message: 'Gagal membuka dokumen PDF.',
+          tone: isPasswordCancelled ? 'warning' : 'error',
+          message: isPasswordCancelled
+            ? 'Dokumen terproteksi kata sandi.'
+            : 'Gagal membuka dokumen PDF.',
           detail: message,
         },
       });
     }
   },
 
+  submitPassword: (password: string) => {
+    set({ passwordRequest: null });
+    resolvePendingPassword(password);
+  },
+
+  cancelPassword: () => {
+    set({ passwordRequest: null });
+    resolvePendingPassword(null);
+  },
+
   closeDocument: () => {
+    openRequestCounter += 1;
+    resolvePendingPassword(null);
     const dispose = get().disposeDocument;
     if (dispose) {
       void dispose().catch(() => {});
@@ -170,7 +266,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       pdfProxy: null,
       disposeDocument: null,
       documentInfo: null,
+      isLoadingDocument: false,
+      passwordRequest: null,
       currentPage: 1,
+      scrollRequest: null,
       zoom: 1,
       zoomMode: 'fit-width',
       viewRotation: 0,
@@ -180,30 +279,76 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   setCurrentPage: (page: number) => {
-    const total = get().documentInfo?.pageCount ?? 0;
-    if (total === 0) return;
-    set({ currentPage: clampPageNumber(page, total) });
+    const { documentInfo, currentPage } = get();
+    if (!documentInfo) return;
+    const clamped = clampPageNumber(page, documentInfo.pageCount);
+    if (clamped !== currentPage) {
+      set({ currentPage: clamped });
+    }
   },
+
+  requestScrollToPage: (page: number) => {
+    const { documentInfo } = get();
+    if (!documentInfo) return;
+    const clamped = clampPageNumber(page, documentInfo.pageCount);
+    set({
+      currentPage: clamped,
+      scrollRequest: { pageNumber: clamped, nonce: scrollNonce++ },
+    });
+  },
+
+  clearScrollRequest: () => set({ scrollRequest: null }),
 
   nextPage: () => {
     const { currentPage, documentInfo } = get();
     if (!documentInfo) return;
     const next = clampPageNumber(currentPage + 1, documentInfo.pageCount);
-    set({ currentPage: next });
-    document.getElementById(`pdf-page-${next}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (next === currentPage) return;
+    set({
+      currentPage: next,
+      scrollRequest: { pageNumber: next, nonce: scrollNonce++ },
+    });
   },
 
   previousPage: () => {
     const { currentPage, documentInfo } = get();
     if (!documentInfo) return;
     const prev = clampPageNumber(currentPage - 1, documentInfo.pageCount);
-    set({ currentPage: prev });
-    document.getElementById(`pdf-page-${prev}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (prev === currentPage) return;
+    set({
+      currentPage: prev,
+      scrollRequest: { pageNumber: prev, nonce: scrollNonce++ },
+    });
+  },
+
+  cachePageDimensions: (pageNumber: number, dimensions: PdfPageDimensions) => {
+    const info = get().documentInfo;
+    if (!info) return;
+    const existing = info.pageDimensions[pageNumber];
+    if (existing && areDimensionsEqual(existing, dimensions)) {
+      return;
+    }
+    set({
+      documentInfo: {
+        ...info,
+        pageDimensions: {
+          ...info.pageDimensions,
+          [pageNumber]: dimensions,
+        },
+      },
+    });
   },
 
   setZoom: (scale: number) => {
     const clamped = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number(scale.toFixed(2))));
     set({ zoom: clamped, zoomMode: 'custom' });
+  },
+
+  syncFitZoomDisplay: (scale: number) => {
+    const rounded = Number(scale.toFixed(2));
+    if (Math.abs(rounded - get().zoom) >= 0.01) {
+      set({ zoom: rounded });
+    }
   },
 
   zoomIn: () => {

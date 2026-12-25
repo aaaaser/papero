@@ -1,8 +1,11 @@
 import type { PDFDocumentProxy } from 'pdfjs-dist';
-import type { PdfMetadataInfo, PdfOutlineNode, PdfPageDimensions } from '@/src/types/pdf';
-import { detectPdfVersionFromBytes } from '@/src/core/pdf-renderer/pdfjsClient';
-
-const PT_TO_MM = 25.4 / 72;
+import type {
+  OpenDocumentInfo,
+  PdfMetadataInfo,
+  PdfOutlineNode,
+  PdfPageDimensions,
+} from '@/src/types/pdf';
+import { extractDimensionsFromPage } from '@/src/core/pdf-renderer/renderService';
 
 function toNullableString(value: unknown): string | null {
   if (typeof value !== 'string') return null;
@@ -10,15 +13,25 @@ function toNullableString(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+export interface ParseMetadataOptions {
+  pdfVersionFromHeader: string | null;
+  wasPasswordProtected: boolean;
+}
+
+/**
+ * Mengekstrak metadata dokumen secara aman dari PDF.js tanpa menuntut pembacaan seluruh halaman.
+ */
 export async function parsePdfMetadata(
   pdfDocument: PDFDocumentProxy,
-  rawBytes: Uint8Array
+  options: ParseMetadataOptions
 ): Promise<PdfMetadataInfo> {
-  const version = detectPdfVersionFromBytes(rawBytes);
+  const { pdfVersionFromHeader, wasPasswordProtected } = options;
 
   try {
     const { info } = await pdfDocument.getMetadata();
     const record = (info ?? {}) as Record<string, unknown>;
+    const encryptFilter = toNullableString(record.EncryptFilterName);
+    const hasEncryptFlag = Boolean(record.IsEncrypted);
 
     return {
       title: toNullableString(record.Title),
@@ -29,8 +42,8 @@ export async function parsePdfMetadata(
       producer: toNullableString(record.Producer),
       creationDate: toNullableString(record.CreationDate),
       modificationDate: toNullableString(record.ModDate),
-      pdfVersion: toNullableString(record.PDFFormatVersion) ?? version,
-      isEncrypted: Boolean(record.IsAcroFormPresent === undefined ? false : record.EncryptFilterName),
+      pdfVersion: toNullableString(record.PDFFormatVersion) ?? pdfVersionFromHeader,
+      isEncrypted: wasPasswordProtected || encryptFilter !== null || hasEncryptFlag,
     };
   } catch {
     return {
@@ -42,44 +55,43 @@ export async function parsePdfMetadata(
       producer: null,
       creationDate: null,
       modificationDate: null,
-      pdfVersion: version,
-      isEncrypted: false,
+      pdfVersion: pdfVersionFromHeader,
+      isEncrypted: wasPasswordProtected,
     };
   }
 }
 
-export async function parsePageDimensions(
-  pdfDocument: PDFDocumentProxy
-): Promise<PdfPageDimensions[]> {
-  const results: PdfPageDimensions[] = [];
+/**
+ * Membaca dimensi satu halaman PDF secara on-demand agar pembukaan dokumen besar tetap cepat.
+ */
+export async function parseSinglePageDimensions(
+  pdfDocument: PDFDocumentProxy,
+  pageNumber: number
+): Promise<PdfPageDimensions> {
+  const page = await pdfDocument.getPage(pageNumber);
+  return extractDimensionsFromPage(page);
+}
 
-  for (let pageNumber = 1; pageNumber <= pdfDocument.numPages; pageNumber += 1) {
-    const page = await pdfDocument.getPage(pageNumber);
-    const viewport = page.getViewport({ scale: 1 });
-    const widthPt = Number(viewport.width.toFixed(2));
-    const heightPt = Number(viewport.height.toFixed(2));
-
-    results.push({
-      widthPt,
-      heightPt,
-      widthMm: Number((widthPt * PT_TO_MM).toFixed(1)),
-      heightMm: Number((heightPt * PT_TO_MM).toFixed(1)),
-      nativeRotation: page.rotate,
-    });
-  }
-
-  return results;
+/**
+ * Helper aman untuk mengambil dimensi halaman aktif (dengan fallback ke halaman pertama).
+ */
+export function getResolvedPageDimensions(
+  documentInfo: OpenDocumentInfo | null,
+  pageNumber: number
+): PdfPageDimensions | null {
+  if (!documentInfo) return null;
+  return documentInfo.pageDimensions[pageNumber] ?? documentInfo.defaultPageDimensions;
 }
 
 type RawOutlineItem = {
-  title: string;
-  dest: string | unknown[] | null;
+  title?: string;
+  dest?: string | unknown[] | null;
   items?: RawOutlineItem[];
 };
 
 async function resolveOutlinePageNumber(
   pdfDocument: PDFDocumentProxy,
-  dest: string | unknown[] | null
+  dest: string | unknown[] | null | undefined
 ): Promise<number | null> {
   if (!dest) return null;
   try {
@@ -97,17 +109,21 @@ async function resolveOutlinePageNumber(
 async function convertOutlineItems(
   pdfDocument: PDFDocumentProxy,
   items: RawOutlineItem[],
-  prefix: string
+  prefix: string,
+  depth = 0
 ): Promise<PdfOutlineNode[]> {
-  const nodes: PdfOutlineNode[] = [];
+  // Batasi kedalaman rekursi agar dokumen rusak/outline melingkar tidak memicu stack overflow.
+  if (depth > 16) return [];
 
+  const nodes: PdfOutlineNode[] = [];
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
+    if (!item || typeof item !== 'object') continue;
     const id = `${prefix}-${i}`;
     const pageNumber = await resolveOutlinePageNumber(pdfDocument, item.dest);
     const children =
-      item.items && item.items.length > 0
-        ? await convertOutlineItems(pdfDocument, item.items, id)
+      Array.isArray(item.items) && item.items.length > 0
+        ? await convertOutlineItems(pdfDocument, item.items, id, depth + 1)
         : [];
 
     nodes.push({
@@ -124,7 +140,7 @@ async function convertOutlineItems(
 export async function parsePdfOutline(pdfDocument: PDFDocumentProxy): Promise<PdfOutlineNode[]> {
   try {
     const raw = (await pdfDocument.getOutline()) as RawOutlineItem[] | null;
-    if (!raw || raw.length === 0) return [];
+    if (!Array.isArray(raw) || raw.length === 0) return [];
     return await convertOutlineItems(pdfDocument, raw, 'outline');
   } catch {
     return [];

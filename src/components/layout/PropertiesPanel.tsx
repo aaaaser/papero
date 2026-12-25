@@ -1,6 +1,7 @@
 import { getToolById } from '@/src/config/tools';
 import { useStudioStore } from '@/src/store/useStudioStore';
 import { ToolStatusNotice } from '@/src/components/sidebar/ToolStatusNotice';
+import { getResolvedPageDimensions } from '@/src/core/pdf-parser/metadataParser';
 import {
   formatFileSize,
   formatPdfDate,
@@ -38,11 +39,12 @@ export function PropertiesPanel() {
   const activeTool = useStudioStore((s) => s.activeTool);
   const resetView = useStudioStore((s) => s.resetView);
   const setZoom = useStudioStore((s) => s.setZoom);
+  const setZoomMode = useStudioStore((s) => s.setZoomMode);
 
   if (!propertiesOpen) return null;
 
   const selectedTool = getToolById(activeTool);
-  const pageDims = documentInfo?.pageDimensions[currentPage - 1];
+  const pageDims = getResolvedPageDimensions(documentInfo, currentPage);
   const paperLabel = pageDims
     ? getPaperSizeLabel(pageDims.widthMm, pageDims.heightMm)
     : null;
@@ -105,7 +107,7 @@ export function PropertiesPanel() {
               onChange={(e) => {
                 const value = e.target.value;
                 if (value === 'fit-width' || value === 'fit-page') {
-                  useStudioStore.getState().setZoomMode(value);
+                  setZoomMode(value);
                 } else {
                   setZoom(Number(value) / 100);
                 }
@@ -190,6 +192,10 @@ export function PropertiesPanel() {
                 label="Versi PDF"
                 value={documentInfo.metadata.pdfVersion}
                 mono
+              />
+              <PropertyRow
+                label="Terenkripsi"
+                value={documentInfo.metadata.isEncrypted ? 'Ya' : 'Tidak'}
               />
               <PropertyRow
                 label="Halaman"

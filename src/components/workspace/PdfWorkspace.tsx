@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type DragEvent,
@@ -10,6 +11,8 @@ import { Loader2 } from 'lucide-react';
 import { useStudioStore } from '@/src/store/useStudioStore';
 import { EmptyWorkspace } from '@/src/components/workspace/EmptyWorkspace';
 import { PdfPageCanvas } from '@/src/components/workspace/PdfPageCanvas';
+import { getResolvedPageDimensions } from '@/src/core/pdf-parser/metadataParser';
+import { normalizePageRotation } from '@/src/core/pdf-renderer/renderService';
 
 interface PdfWorkspaceProps {
   onOpenFileClick: () => void;
@@ -33,76 +36,118 @@ export function PdfWorkspace({ onOpenFileClick }: PdfWorkspaceProps) {
   const documentInfo = useStudioStore((s) => s.documentInfo);
   const isLoadingDocument = useStudioStore((s) => s.isLoadingDocument);
   const loadError = useStudioStore((s) => s.loadError);
+  const currentPage = useStudioStore((s) => s.currentPage);
+  const scrollRequest = useStudioStore((s) => s.scrollRequest);
   const zoom = useStudioStore((s) => s.zoom);
   const zoomMode = useStudioStore((s) => s.zoomMode);
   const viewRotation = useStudioStore((s) => s.viewRotation);
   const activeTool = useStudioStore((s) => s.activeTool);
+
   const openFile = useStudioStore((s) => s.openFile);
   const setCurrentPage = useStudioStore((s) => s.setCurrentPage);
+  const clearScrollRequest = useStudioStore((s) => s.clearScrollRequest);
+  const cachePageDimensions = useStudioStore((s) => s.cachePageDimensions);
+  const syncFitZoomDisplay = useStudioStore((s) => s.syncFitZoomDisplay);
 
-  // Pantau ukuran viewport workspace untuk kalkulasi fit-width / fit-page yang akurat.
+  const documentId = documentInfo?.id ?? null;
+
+  // Reset visibility map setiap kali dokumen berganti atau ditutup.
+  useEffect(() => {
+    visibilityMapRef.current.clear();
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = 0;
+      scrollContainerRef.current.scrollLeft = 0;
+    }
+  }, [documentId]);
+
+  // Eksekusi permintaan scroll dari toolbar, thumbnail, bookmark, status bar, atau keyboard.
+  useEffect(() => {
+    if (!scrollRequest) return;
+    const target = document.getElementById(`pdf-page-${scrollRequest.pageNumber}`);
+    if (target) {
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    clearScrollRequest();
+  }, [scrollRequest, clearScrollRequest]);
+
+  // Pantau ukuran viewport workspace; abaikan perubahan <= 1px agar scrollbar tidak memicu loop.
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
 
     const updateSize = () => {
-      setContainerSize({ width: el.clientWidth, height: el.clientHeight });
+      const nextWidth = el.clientWidth;
+      const nextHeight = el.clientHeight;
+      setContainerSize((prev) => {
+        if (
+          Math.abs(prev.width - nextWidth) < 2 &&
+          Math.abs(prev.height - nextHeight) < 2
+        ) {
+          return prev;
+        }
+        return { width: nextWidth, height: nextHeight };
+      });
     };
-    updateSize();
 
+    updateSize();
     const observer = new ResizeObserver(updateSize);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [documentInfo]);
+  }, [documentId]);
 
-  const effectiveScale = (() => {
-    if (!documentInfo || documentInfo.pageDimensions.length === 0) return zoom;
-    const firstPage = documentInfo.pageDimensions[0];
-    const normalizedRot = ((viewRotation % 360) + 360) % 360;
+  // Fit-width dan fit-page menggunakan dimensi halaman aktif (akurat untuk dokumen ukuran campuran).
+  const activePageDims = getResolvedPageDimensions(documentInfo, currentPage);
+  const effectiveScale = useMemo(() => {
+    if (!activePageDims || zoomMode === 'custom') return zoom;
+
+    const normalizedRot = normalizePageRotation(viewRotation);
     const swapped = normalizedRot === 90 || normalizedRot === 270;
-    const pageW = swapped ? firstPage.heightPt : firstPage.widthPt;
-    const pageH = swapped ? firstPage.widthPt : firstPage.heightPt;
+    const pageW = swapped ? activePageDims.heightPt : activePageDims.widthPt;
+    const pageH = swapped ? activePageDims.widthPt : activePageDims.heightPt;
 
     const usableW = Math.max(240, containerSize.width - 64);
     const usableH = Math.max(240, containerSize.height - 64);
 
     if (zoomMode === 'fit-width') {
-      return Math.max(0.25, Math.min(3.0, Number((usableW / pageW).toFixed(3))));
+      return Math.max(0.25, Math.min(3.0, Number((usableW / pageW).toFixed(2))));
     }
-    if (zoomMode === 'fit-page') {
-      const ratio = Math.min(usableW / pageW, usableH / pageH);
-      return Math.max(0.25, Math.min(3.0, Number(ratio.toFixed(3))));
-    }
-    return zoom;
-  })();
+    const ratio = Math.min(usableW / pageW, usableH / pageH);
+    return Math.max(0.25, Math.min(3.0, Number(ratio.toFixed(2))));
+  }, [activePageDims, zoomMode, viewRotation, containerSize.width, containerSize.height, zoom]);
 
-  // Sinkronkan tampilan angka zoom di toolbar/status bar ketika mode fit aktif.
+  // Sinkronkan tampilan zoom di toolbar/status bar tanpa memasukkan `zoom` ke dependency array.
   useEffect(() => {
-    if (documentInfo && zoomMode !== 'custom') {
-      const rounded = Number(effectiveScale.toFixed(2));
-      if (Math.abs(rounded - zoom) >= 0.01) {
-        useStudioStore.setState({ zoom: rounded });
-      }
-    }
-  }, [documentInfo, zoomMode, effectiveScale, zoom]);
+    if (!documentId || zoomMode === 'custom') return;
+    syncFitZoomDisplay(effectiveScale);
+  }, [documentId, zoomMode, effectiveScale, syncFitZoomDisplay]);
 
   const handleVisibleChange = useCallback(
     (pageNumber: number, ratio: number) => {
-      visibilityMapRef.current.set(pageNumber, ratio);
-      let bestPage = pageNumber;
-      let bestRatio = -1;
+      if (ratio <= 0) {
+        visibilityMapRef.current.delete(pageNumber);
+      } else {
+        visibilityMapRef.current.set(pageNumber, ratio);
+      }
+
+      let bestPage = -1;
+      let bestRatio = 0;
       for (const [page, value] of visibilityMapRef.current.entries()) {
         if (value > bestRatio) {
           bestRatio = value;
           bestPage = page;
         }
       }
-      if (bestRatio > 0.15) {
+      if (bestPage > 0 && bestRatio >= 0.15) {
         setCurrentPage(bestPage);
       }
     },
     [setCurrentPage]
   );
+
+  const pageNumbers = useMemo(() => {
+    if (!documentInfo) return [];
+    return Array.from({ length: documentInfo.pageCount }, (_, i) => i + 1);
+  }, [documentInfo]);
 
   const handleDragOver = (e: DragEvent<HTMLElement>) => {
     e.preventDefault();
@@ -185,18 +230,24 @@ export function PdfWorkspace({ onOpenFileClick }: PdfWorkspaceProps) {
           }`}
         >
           <div className="flex flex-col items-center gap-6 min-w-max">
-            {documentInfo.pageDimensions.map((dims, idx) => (
-              <PdfPageCanvas
-                key={`${documentInfo.id}-page-${idx + 1}`}
-                pdfProxy={pdfProxy}
-                pageNumber={idx + 1}
-                scale={effectiveScale}
-                rotationOffset={viewRotation}
-                baseWidthPt={dims.widthPt}
-                baseHeightPt={dims.heightPt}
-                onVisibleChange={handleVisibleChange}
-              />
-            ))}
+            {pageNumbers.map((pageNumber) => {
+              const dims =
+                documentInfo.pageDimensions[pageNumber] ??
+                documentInfo.defaultPageDimensions;
+              return (
+                <PdfPageCanvas
+                  key={`${documentInfo.id}-page-${pageNumber}`}
+                  pdfProxy={pdfProxy}
+                  pageNumber={pageNumber}
+                  scale={effectiveScale}
+                  rotationOffset={viewRotation}
+                  baseWidthPt={dims.widthPt}
+                  baseHeightPt={dims.heightPt}
+                  onVisibleChange={handleVisibleChange}
+                  onDimensionsResolved={cachePageDimensions}
+                />
+              );
+            })}
           </div>
         </div>
       )}

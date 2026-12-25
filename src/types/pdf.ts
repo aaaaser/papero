@@ -67,8 +67,21 @@ export interface OpenDocumentInfo {
   loadedAt: string;
   sourcePath: string | null;
   metadata: PdfMetadataInfo;
-  pageDimensions: PdfPageDimensions[];
+  /** Dimensi halaman dasar (dari halaman 1) untuk placeholder sebelum halaman lain dimuat. */
+  defaultPageDimensions: PdfPageDimensions;
+  /** Cache dimensi aktual per nomor halaman (1-based) yang diisi secara lazy saat halaman dirender. */
+  pageDimensions: Record<number, PdfPageDimensions>;
   outline: PdfOutlineNode[];
+}
+
+export interface PasswordRequestState {
+  fileName: string;
+  isIncorrectAttempt: boolean;
+}
+
+export interface ScrollRequest {
+  pageNumber: number;
+  nonce: number;
 }
 
 export interface StudioNotice {

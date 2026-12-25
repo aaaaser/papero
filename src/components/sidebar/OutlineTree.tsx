@@ -10,14 +10,12 @@ interface OutlineItemProps {
 
 function OutlineItem({ node, depth }: OutlineItemProps) {
   const [expanded, setExpanded] = useState(depth < 1);
-  const setCurrentPage = useStudioStore((s) => s.setCurrentPage);
+  const requestScrollToPage = useStudioStore((s) => s.requestScrollToPage);
   const hasChildren = node.children.length > 0;
 
   const handleNavigate = () => {
     if (node.pageNumber) {
-      setCurrentPage(node.pageNumber);
-      const el = document.getElementById(`pdf-page-${node.pageNumber}`);
-      el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      requestScrollToPage(node.pageNumber);
     }
   };
 

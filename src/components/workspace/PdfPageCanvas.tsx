@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
-import { startPageRender } from '@/src/core/pdf-renderer/renderService';
+import type { PdfPageDimensions } from '@/src/types/pdf';
+import {
+  isRenderCancelledError,
+  normalizePageRotation,
+  releaseCanvasMemory,
+  releasePageResources,
+  startPageRender,
+} from '@/src/core/pdf-renderer/renderService';
 
 interface PdfPageCanvasProps {
   pdfProxy: PDFDocumentProxy;
@@ -10,6 +17,7 @@ interface PdfPageCanvasProps {
   baseWidthPt: number;
   baseHeightPt: number;
   onVisibleChange?: (pageNumber: number, ratio: number) => void;
+  onDimensionsResolved?: (pageNumber: number, dimensions: PdfPageDimensions) => void;
 }
 
 export function PdfPageCanvas({
@@ -20,69 +28,124 @@ export function PdfPageCanvas({
   baseWidthPt,
   baseHeightPt,
   onVisibleChange,
+  onDimensionsResolved,
 }: PdfPageCanvasProps) {
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [nearViewport, setNearViewport] = useState(pageNumber <= 3);
+  const [isNearViewport, setIsNearViewport] = useState(pageNumber <= 2);
   const [isRendered, setIsRendered] = useState(false);
+  const [renderError, setRenderError] = useState<string | null>(null);
 
-  const normalizedRot = ((rotationOffset % 360) + 360) % 360;
+  const normalizedRot = normalizePageRotation(rotationOffset);
   const swapped = normalizedRot === 90 || normalizedRot === 270;
   const displayWidth = Math.max(1, Math.floor((swapped ? baseHeightPt : baseWidthPt) * scale));
   const displayHeight = Math.max(1, Math.floor((swapped ? baseWidthPt : baseHeightPt) * scale));
 
-  // Lazy mount rendering agar penggunaan RAM & CPU tetap efisien pada dokumen besar.
+  // Observer 1: kelola alokasi & pelepasan canvas dua arah agar RAM stabil pada dokumen besar.
   useEffect(() => {
     const el = wrapperRef.current;
     if (!el) return;
 
-    const observer = new IntersectionObserver(
+    const renderObserver = new IntersectionObserver(
       (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) {
-            setNearViewport(true);
-          }
-          onVisibleChange?.(pageNumber, entry.intersectionRatio);
-        }
+        const entry = entries[0];
+        if (!entry) return;
+        setIsNearViewport(entry.isIntersecting);
       },
       {
-        rootMargin: '400px 0px',
-        threshold: [0, 0.25, 0.5, 0.75, 1],
+        rootMargin: '700px 0px',
+        threshold: 0,
       }
     );
 
-    observer.observe(el);
-    return () => observer.disconnect();
+    renderObserver.observe(el);
+    return () => renderObserver.disconnect();
+  }, []);
+
+  // Observer 2: pantau rasio visibilitas tepat di viewport (rootMargin 0px) untuk halaman aktif.
+  useEffect(() => {
+    const el = wrapperRef.current;
+    if (!el || !onVisibleChange) return;
+
+    const visibilityObserver = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        onVisibleChange(pageNumber, entry.isIntersecting ? entry.intersectionRatio : 0);
+      },
+      {
+        rootMargin: '0px',
+        threshold: [0, 0.15, 0.35, 0.6, 0.85, 1],
+      }
+    );
+
+    visibilityObserver.observe(el);
+    return () => {
+      visibilityObserver.disconnect();
+      onVisibleChange(pageNumber, 0);
+    };
   }, [pageNumber, onVisibleChange]);
 
+  // Render saat dekat viewport, dan lepas bitmap canvas + resource halaman saat menjauh.
   useEffect(() => {
-    if (!nearViewport || !canvasRef.current) return;
+    if (!isNearViewport) {
+      releaseCanvasMemory(canvasRef.current);
+      setIsRendered(false);
+      setRenderError(null);
+      releasePageResources(pdfProxy, pageNumber);
+      return;
+    }
 
-    let cancelled = false;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    let disposed = false;
     setIsRendered(false);
+    setRenderError(null);
 
     const handle = startPageRender({
       pdfDocument: pdfProxy,
       pageNumber,
-      canvas: canvasRef.current,
+      canvas,
       scale,
       rotationOffset,
       maxPixelRatio: 2,
+      onPageMetrics: (dims) => {
+        if (!disposed) {
+          onDimensionsResolved?.(pageNumber, dims);
+        }
+      },
     });
 
     handle.task
       .then(() => {
-        if (!cancelled) setIsRendered(true);
+        if (!disposed) {
+          setIsRendered(true);
+        }
       })
-      .catch(() => {
-        // Pembatalan render normal ketika zoom atau rotasi diubah cepat.
+      .catch((error: unknown) => {
+        if (disposed || isRenderCancelledError(error)) {
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Gagal merender halaman PDF.';
+        setRenderError(message);
       });
 
     return () => {
-      cancelled = true;
+      disposed = true;
       handle.cancel();
     };
-  }, [nearViewport, pdfProxy, pageNumber, scale, rotationOffset]);
+  }, [isNearViewport, pdfProxy, pageNumber, scale, rotationOffset, onDimensionsResolved]);
+
+  // Pastikan memori canvas & halaman dilepas saat komponen di-unmount.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    return () => {
+      releaseCanvasMemory(canvas);
+      releasePageResources(pdfProxy, pageNumber);
+    };
+  }, [pdfProxy, pageNumber]);
 
   return (
     <div
@@ -95,14 +158,27 @@ export function PdfPageCanvas({
       <canvas
         ref={canvasRef}
         className={`block w-full h-full transition-opacity duration-150 ${
-          isRendered ? 'opacity-100' : 'opacity-0'
+          isRendered && !renderError ? 'opacity-100' : 'opacity-0'
         }`}
       />
-      {!isRendered && (
+      {!isRendered && !renderError && (
         <div className="absolute inset-0 flex items-center justify-center bg-white">
           <span className="text-xs font-mono text-[#9CA3AF] tabular-nums">
             Halaman {pageNumber}
           </span>
+        </div>
+      )}
+      {renderError && (
+        <div
+          className="absolute inset-0 flex flex-col items-center justify-center bg-white p-6 text-center"
+          role="alert"
+        >
+          <p className="text-xs font-semibold text-[#991B1B]">
+            Halaman {pageNumber} gagal dirender
+          </p>
+          <p className="mt-1 text-[11px] text-[#6B7280] max-w-xs break-words">
+            {renderError}
+          </p>
         </div>
       )}
     </div>

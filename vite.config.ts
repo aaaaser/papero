@@ -27,6 +27,61 @@ export default defineConfig(() => {
           }
         },
       },
+      // Menyediakan CMaps, standard fonts, dan WASM PDF.js secara lokal (offline-first)
+      // baik pada server dev maupun hasil build produksi/Tauri WebView2.
+      {
+        name: 'pdfjs-local-assets',
+        configureServer(server) {
+          const pdfjsRoot = path.resolve(__dirname, 'node_modules/pdfjs-dist');
+          const allowedDirs = new Set(['cmaps', 'standard_fonts', 'wasm']);
+          const mimeTypes: Record<string, string> = {
+            '.bcmap': 'application/octet-stream',
+            '.pfb': 'application/octet-stream',
+            '.ttf': 'font/ttf',
+            '.otf': 'font/otf',
+            '.wasm': 'application/wasm',
+            '.js': 'text/javascript',
+            '.mjs': 'text/javascript',
+            '.icc': 'application/octet-stream',
+          };
+
+          server.middlewares.use('/pdfjs', (req, res, next) => {
+            const rawUrl = req.url?.split('?')[0] ?? '';
+            const segments = rawUrl.split('/').filter(Boolean);
+            if (segments.length < 2 || !allowedDirs.has(segments[0])) {
+              next();
+              return;
+            }
+            const safePath = path.resolve(pdfjsRoot, ...segments);
+            if (!safePath.startsWith(pdfjsRoot + path.sep) || !fs.existsSync(safePath)) {
+              next();
+              return;
+            }
+            const stat = fs.statSync(safePath);
+            if (!stat.isFile()) {
+              next();
+              return;
+            }
+            const ext = path.extname(safePath).toLowerCase();
+            res.setHeader('Content-Type', mimeTypes[ext] ?? 'application/octet-stream');
+            fs.createReadStream(safePath).pipe(res);
+          });
+        },
+        closeBundle(error?: Error): void {
+          if (error) {
+            return;
+          }
+          const pdfjsRoot = path.resolve(__dirname, 'node_modules/pdfjs-dist');
+          const outRoot = path.resolve(__dirname, 'dist/pdfjs');
+          for (const dirName of ['cmaps', 'standard_fonts', 'wasm']) {
+            const source = path.join(pdfjsRoot, dirName);
+            const target = path.join(outRoot, dirName);
+            if (fs.existsSync(source)) {
+              fs.cpSync(source, target, {recursive: true, force: true});
+            }
+          }
+        },
+      },
     ],
     // Pre-bundle pre-installed React hook libraries at boot so lazy discovery
     // with HMR disabled cannot split React across mismatched .vite/deps hashes.

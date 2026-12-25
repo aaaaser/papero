@@ -7,6 +7,7 @@ import { PropertiesPanel } from '@/src/components/layout/PropertiesPanel';
 import { StatusBar } from '@/src/components/layout/StatusBar';
 import { PdfWorkspace } from '@/src/components/workspace/PdfWorkspace';
 import { ShortcutModal } from '@/src/components/common/ShortcutModal';
+import { PasswordModal } from '@/src/components/common/PasswordModal';
 import { useStudioStore } from '@/src/store/useStudioStore';
 
 export default function App() {
@@ -14,6 +15,7 @@ export default function App() {
 
   const openFile = useStudioStore((s) => s.openFile);
   const notice = useStudioStore((s) => s.notice);
+  const passwordRequest = useStudioStore((s) => s.passwordRequest);
   const dismissNotice = useStudioStore((s) => s.dismissNotice);
   const toggleSidebar = useStudioStore((s) => s.toggleSidebar);
   const toggleProperties = useStudioStore((s) => s.toggleProperties);
@@ -92,12 +94,12 @@ export default function App() {
         return;
       }
 
-      if (e.key === 'Escape' && notice) {
+      if (e.key === 'Escape' && notice && !passwordRequest) {
         dismissNotice();
         return;
       }
 
-      if (isTyping || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (isTyping || e.ctrlKey || e.metaKey || e.altKey || passwordRequest) return;
 
       if (e.key.toLowerCase() === 'v') {
         setActiveTool('select');
@@ -122,6 +124,7 @@ export default function App() {
     nextPage,
     previousPage,
     notice,
+    passwordRequest,
     dismissNotice,
   ]);
 
@@ -147,6 +150,7 @@ export default function App() {
 
       <StatusBar />
       <ShortcutModal />
+      <PasswordModal />
 
       {notice && (
         <div

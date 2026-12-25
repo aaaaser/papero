@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
-import { startPageRender } from '@/src/core/pdf-renderer/renderService';
+import {
+  isRenderCancelledError,
+  releaseCanvasMemory,
+  releasePageResources,
+  startPageRender,
+} from '@/src/core/pdf-renderer/renderService';
 import { useStudioStore } from '@/src/store/useStudioStore';
 
 interface ThumbnailItemProps {
@@ -22,33 +27,46 @@ function ThumbnailItem({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [isVisible, setIsVisible] = useState(pageNumber <= 6);
   const [rendered, setRendered] = useState(false);
+  const [renderFailed, setRenderFailed] = useState(false);
 
+  // Observer dua arah agar bitmap thumbnail dilepas ketika jauh keluar dari viewport sidebar.
   useEffect(() => {
     const el = containerRef.current;
-    if (!el || isVisible) return;
+    if (!el) return;
 
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          setIsVisible(true);
-          observer.disconnect();
-        }
+        const entry = entries[0];
+        if (!entry) return;
+        setIsVisible(entry.isIntersecting);
       },
-      { rootMargin: '200px 0px' }
+      { rootMargin: '250px 0px', threshold: 0 }
     );
 
     observer.observe(el);
     return () => observer.disconnect();
-  }, [isVisible]);
+  }, []);
 
   useEffect(() => {
-    if (!isVisible || !canvasRef.current) return;
+    if (!isVisible) {
+      releaseCanvasMemory(canvasRef.current);
+      setRendered(false);
+      setRenderFailed(false);
+      releasePageResources(pdfProxy, pageNumber);
+      return;
+    }
+
+    const canvas = canvasRef.current;
+    if (!canvas) return;
 
     let disposed = false;
+    setRendered(false);
+    setRenderFailed(false);
+
     const renderHandle = startPageRender({
       pdfDocument: pdfProxy,
       pageNumber,
-      canvas: canvasRef.current,
+      canvas,
       scale: 0.24,
       rotationOffset,
       maxPixelRatio: 1.5,
@@ -58,8 +76,11 @@ function ThumbnailItem({
       .then(() => {
         if (!disposed) setRendered(true);
       })
-      .catch(() => {
-        // Pembatalan render normal saat pengguna menutup atau memutar dokumen.
+      .catch((error: unknown) => {
+        if (disposed || isRenderCancelledError(error)) {
+          return;
+        }
+        setRenderFailed(true);
       });
 
     return () => {
@@ -67,6 +88,14 @@ function ThumbnailItem({
       renderHandle.cancel();
     };
   }, [isVisible, pdfProxy, pageNumber, rotationOffset]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    return () => {
+      releaseCanvasMemory(canvas);
+      releasePageResources(pdfProxy, pageNumber);
+    };
+  }, [pdfProxy, pageNumber]);
 
   return (
     <button
@@ -88,12 +117,17 @@ function ThumbnailItem({
         <canvas
           ref={canvasRef}
           className={`block max-w-[138px] max-h-[190px] w-auto h-auto transition-opacity duration-150 ${
-            rendered ? 'opacity-100' : 'opacity-0'
+            rendered && !renderFailed ? 'opacity-100' : 'opacity-0'
           }`}
         />
-        {!rendered && (
+        {!rendered && !renderFailed && (
           <span className="absolute inset-0 flex items-center justify-center text-[11px] font-mono text-[#9CA3AF]">
             {pageNumber}
+          </span>
+        )}
+        {renderFailed && (
+          <span className="absolute inset-0 flex items-center justify-center text-[10px] font-medium text-[#B91C1C]">
+            Gagal
           </span>
         )}
       </div>
@@ -113,7 +147,7 @@ export function PageThumbnails() {
   const documentInfo = useStudioStore((s) => s.documentInfo);
   const currentPage = useStudioStore((s) => s.currentPage);
   const viewRotation = useStudioStore((s) => s.viewRotation);
-  const setCurrentPage = useStudioStore((s) => s.setCurrentPage);
+  const requestScrollToPage = useStudioStore((s) => s.requestScrollToPage);
 
   if (!pdfProxy || !documentInfo) {
     return (
@@ -134,11 +168,7 @@ export function PageThumbnails() {
           pageNumber={pageNumber}
           isActive={pageNumber === currentPage}
           rotationOffset={viewRotation}
-          onSelect={(page) => {
-            setCurrentPage(page);
-            const target = document.getElementById(`pdf-page-${page}`);
-            target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-          }}
+          onSelect={requestScrollToPage}
         />
       ))}
     </div>
