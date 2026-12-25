@@ -1,0 +1,6 @@
+{
+  "name": "PDF Studio",
+  "description": "Fondasi aplikasi desktop PDF Editor modern berbasis React, TypeScript, Vite, Tailwind CSS, Zustand, PDF.js, dan Tauri 2 (Rust) dengan pemrosesan 100% lokal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

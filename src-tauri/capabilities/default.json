@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Hak akses minimum bawaan untuk jendela utama PDF Studio.",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}
